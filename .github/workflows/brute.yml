@@ -1,0 +1,124 @@
+name: key-brute
+on:
+  workflow_dispatch:
+    inputs:
+      prefix:
+        description: "Fixed prefix (e.g. ORSTED)"
+        required: true
+        default: "ORSTED"
+      groups:
+        description: "Number of XXXXX groups (each 4 chars)"
+        required: true
+        default: "3"
+      charset:
+        description: "Charset per X"
+        required: true
+        default: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+      workers:
+        description: "Parallel GitHub runners (1-20)"
+        required: true
+        default: "4"
+      shards:
+        description: "Shards per worker"
+        required: true
+        default: "50"
+      validator_url:
+        description: "URL that returns 200/JSON ok on valid key (empty = dry-run)"
+        required: false
+        default: ""
+      validator_field:
+        description: "JSON field in response that must equal 'true'"
+        required: false
+        default: "valid"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        run: |
+          python3 - <<'PY'
+          import os, json
+          n = int(os.environ["WORKERS"])
+          matrix = {"shard": list(range(n))}
+          print("matrix=" + json.dumps(matrix))
+          PY
+        env:
+          WORKERS: ${{ inputs.workers }}
+
+  grind:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: run shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL: ${{ inputs.workers }}
+          PREFIX: ${{ inputs.prefix }}
+          GROUPS: ${{ inputs.groups }}
+          CHARSET: ${{ inputs.charset }}
+          SUBSHARDS: ${{ inputs.shards }}
+          VALIDATOR_URL: ${{ inputs.validator_url }}
+          VALIDATOR_FIELD: ${{ inputs.validator_field }}
+        run: |
+          python3 bruteforce.py \
+            --prefix "$PREFIX" \
+            --groups "$GROUPS" \
+            --charset "$CHARSET" \
+            --shard "$SHARD" \
+            --total "$TOTAL" \
+            --subshards "$SUBSHARDS" \
+            --validator-url "$VALIDATOR_URL" \
+            --validator-field "$VALIDATOR_FIELD" \
+            --out "hits-$SHARD.jsonl"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hits-${{ matrix.shard }}
+          path: hits-${{ matrix.shard }}.jsonl
+          if-no-files-found: ignore
+
+  report:
+    needs: grind
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: summarize
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          hits = []
+          for p in glob.glob("artifacts/**/*.jsonl", recursive=True):
+              for line in open(p):
+                  line = line.strip()
+                  if line:
+                      hits.append(json.loads(line))
+          os.makedirs("out", exist_ok=True)
+          with open("out/all-hits.json", "w") as f:
+              json.dump(hits, f, indent=2)
+          print(f"total hits: {len(hits)}")
+          for h in hits[:50]:
+              print(h["key"], "->", h.get("response", "")[:80])
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: all-hits
+          path: out/all-hits.json
