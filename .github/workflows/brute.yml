@@ -21,17 +21,54 @@ on:
       shards:
         description: "Shards per worker"
         required: true
-        default: "50"
+        default: "1"
+
       validator_url:
-        description: "URL that returns 200/JSON ok on valid key (empty = dry-run)"
+        description: "URL of the key-check endpoint (empty = dry-run)"
         required: false
         default: ""
       validator_field:
-        description: "JSON field in response that must equal 'true'"
+        description: "JSON field that must be 'true' on a valid key"
         required: false
         default: "valid"
 
-      # ---- v2 knobs ----
+      method:
+        description: "GET or POST"
+        required: false
+        default: "GET"
+      body_template:
+        description: "POST body template; {key} substituted, {csrf} optional"
+        required: false
+        default: '{"key":"{key}"}'
+      content_type:
+        description: "Content-Type header for POST"
+        required: false
+        default: "application/json"
+      csrf_path:
+        description: "Page URL to GET a CSRF token (empty = none)"
+        required: false
+        default: ""
+      csrf_field:
+        description: "CSRF field name (cookie, meta, JSON key)"
+        required: false
+        default: "csrf_token"
+      csrf_header:
+        description: "Header name to send CSRF token in"
+        required: false
+        default: "X-CSRF-Token"
+      success_codes:
+        description: "Comma list of success HTTP codes"
+        required: false
+        default: "200"
+      success_redirect_contains:
+        description: "Substring of Location header marking success"
+        required: false
+        default: ""
+      fail_field_value:
+        description: "If set, --validator-field != this value means success"
+        required: false
+        default: ""
+
       checksum:
         description: "Checksum skip: none | luhn36 | sha256p"
         required: false
@@ -49,7 +86,7 @@ on:
         required: false
         default: "64"
       header:
-        description: "Extra headers, ;-separated (e.g. 'Authorization:Bearer x;X-Api-Version:2')"
+        description: "Extra headers, ;-separated (e.g. 'Authorization:Bearer x')"
         required: false
         default: ""
 
@@ -64,8 +101,7 @@ jobs:
           python3 - <<'PY'
           import os, json
           n = int(os.environ["WORKERS"])
-          matrix = {"shard": list(range(n))}
-          print("matrix=" + json.dumps(matrix))
+          print("matrix=" + json.dumps({"shard": list(range(n))}))
           PY
         env:
           WORKERS: ${{ inputs.workers }}
@@ -79,16 +115,20 @@ jobs:
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
-        with: { python-version: "3.11" }
-      - run: pip install aiohttp
+        with:
+          python-version: "3.11"
+
+      - name: install deps
+        run: pip install --upgrade aiohttp
 
       - name: restore shard state
         uses: actions/download-artifact@v4
         with:
           name: state-${{ matrix.shard }}
           path: .
-        continue-on-error: true   # first run has no state
+        continue-on-error: true
 
       - name: run shard
         env:
@@ -100,19 +140,48 @@ jobs:
           SUBSHARDS: ${{ inputs.shards }}
           VALIDATOR_URL: ${{ inputs.validator_url }}
           VALIDATOR_FIELD: ${{ inputs.validator_field }}
+          METHOD: ${{ inputs.method }}
+          BODY_TEMPLATE: ${{ inputs.body_template }}
+          CONTENT_TYPE: ${{ inputs.content_type }}
+          CSRF_PATH: ${{ inputs.csrf_path }}
+          CSRF_FIELD: ${{ inputs.csrf_field }}
+          CSRF_HEADER: ${{ inputs.csrf_header }}
+          SUCCESS_CODES: ${{ inputs.success_codes }}
+          SUCCESS_REDIRECT_CONTAINS: ${{ inputs.success_redirect_contains }}
+          FAIL_FIELD_VALUE: ${{ inputs.fail_field_value }}
           CHECKSUM: ${{ inputs.checksum }}
           CHECKSUM_ARG: ${{ inputs.checksum_arg }}
           BATCH: ${{ inputs.batch }}
           CONCURRENCY: ${{ inputs.concurrency }}
           HEADER: ${{ inputs.header }}
         run: |
+          BATCH_FLAG=""
+          if [ "$BATCH" = "true" ]; then BATCH_FLAG="--batch"; fi
           python3 bruteforce_v2.py \
-            --prefix "$PREFIX" --groups "$GROUPS" --charset "$CHARSET" \
-            --shard "$SHARD" --total "$TOTAL" --subshards "$SUBSHARDS" \
-            --validator-url "$VALIDATOR_URL" --validator-field "$VALIDATOR_FIELD" \
-            --checksum "$CHECKSUM" --checksum-arg "$CHECKSUM_ARG" \
-            --batch "$BATCH" --concurrency "$CONCURRENCY" --header "$HEADER" \
-            --out "hits-$SHARD.jsonl" --state "state-$SHARD.json"
+            --prefix "$PREFIX" \
+            --groups "$GROUPS" \
+            --charset "$CHARSET" \
+            --shard "$SHARD" \
+            --total "$TOTAL" \
+            --subshards "$SUBSHARDS" \
+            --validator-url "$VALIDATOR_URL" \
+            --validator-field "$VALIDATOR_FIELD" \
+            --method "$METHOD" \
+            --body-template "$BODY_TEMPLATE" \
+            --content-type "$CONTENT_TYPE" \
+            --csrf-path "$CSRF_PATH" \
+            --csrf-field "$CSRF_FIELD" \
+            --csrf-header "$CSRF_HEADER" \
+            --success-codes "$SUCCESS_CODES" \
+            --success-redirect-contains "$SUCCESS_REDIRECT_CONTAINS" \
+            --fail-field-value "$FAIL_FIELD_VALUE" \
+            --checksum "$CHECKSUM" \
+            --checksum-arg "$CHECKSUM_ARG" \
+            $BATCH_FLAG \
+            --concurrency "$CONCURRENCY" \
+            --header "$HEADER" \
+            --out "hits-$SHARD.jsonl" \
+            --state "state-$SHARD.json"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -136,6 +205,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+
       - name: summarize
         run: |
           python3 - <<'PY'
@@ -145,14 +215,17 @@ jobs:
               for line in open(p):
                   line = line.strip()
                   if line:
-                      hits.append(json.loads(line))
+                      rec = json.loads(line)
+                      if not rec.get("_done"):
+                          hits.append(rec)
           os.makedirs("out", exist_ok=True)
           with open("out/all-hits.json", "w") as f:
               json.dump(hits, f, indent=2)
           print(f"total hits: {len(hits)}")
           for h in hits[:50]:
-              print(h["key"], "->", h.get("response", "")[:80])
+              print(h["key"])
           PY
+
       - uses: actions/upload-artifact@v4
         with:
           name: all-hits
